@@ -1,0 +1,12 @@
+.DS_Store
+.env
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+easyonboard.db
+backend/easyonboard.db
+backend/evaluation-results.jsonl
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
