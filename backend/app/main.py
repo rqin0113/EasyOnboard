@@ -1,21 +1,32 @@
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select
-import re
-from .data import TOOLS, ONBOARDING, load_documents
-from .db import Base, engine, SessionLocal, ChecklistState
-from .schemas import ChatRequest, TroubleshootingStart, TroubleshootingMessage, AccessRequestDraft, OnboardingUpdate
-from .retrieval import retrieve
-from .workflows import start as start_workflow, message as workflow_message
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# Load backend/.env or the repo-root .env before modules read configuration.
+for env_file in (Path(__file__).resolve().parents[1] / ".env", Path(__file__).resolve().parents[2] / ".env"):
+    load_dotenv(env_file, override=False)
+
+from fastapi import FastAPI, HTTPException, Query  # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from sqlalchemy import select  # noqa: E402
+
+from . import llm  # noqa: E402
+from .assistant import answer  # noqa: E402
+from .data import TOOLS, ONBOARDING, get_tool, load_documents  # noqa: E402
+from .db import Base, engine, SessionLocal, ChecklistState  # noqa: E402
+from .schemas import ChatRequest, TroubleshootingStart, TroubleshootingMessage, AccessRequestDraft, OnboardingUpdate  # noqa: E402
+from .retrieval import retrieve  # noqa: E402
+from .workflows import start as start_workflow, message as workflow_message  # noqa: E402
 
 Base.metadata.create_all(engine)
-app = FastAPI(title="EasyOnboard API", version="0.1.0", description="Synthetic-data onboarding demo API")
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_methods=["*"], allow_headers=["*"])
+app = FastAPI(title="EasyOnboard API", version="1.0.0", description="Documentation-grounded onboarding assistant API (synthetic demo data)")
+app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(","), allow_methods=["*"], allow_headers=["*"])
 DOCS = load_documents()
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "mode": "deterministic-demo", "documents": len(DOCS)}
+    return {"status": "ok", "mode": "openai" if llm.enabled() else "extractive", "model": llm.model_name() if llm.enabled() else None, "documents": len(DOCS)}
 
 @app.get("/api/tools")
 def tools():
@@ -23,7 +34,7 @@ def tools():
 
 @app.get("/api/tools/{tool_id}")
 def tool_detail(tool_id: str):
-    tool = next((tool for tool in TOOLS if tool["id"] == tool_id), None)
+    tool = get_tool(tool_id)
     if not tool:
         raise HTTPException(404, "Tool not found")
     return {**tool, "documents": [d for d in DOCS if d["tool_id"] == tool_id]}
@@ -44,33 +55,9 @@ def document_detail(document_id: str):
 
 @app.post("/api/chat")
 def chat(payload: ChatRequest):
-    inferred_tool = payload.tool_id
-    if inferred_tool is None:
-        question = payload.question.lower()
-        if "loadrunner" in question:
-            inferred_tool = "loadrunner"
-        elif "source control" in question or "repository" in question:
-            inferred_tool = "source-control"
-        elif "test environment" in question or "sandbox" in question:
-            inferred_tool = "test-environment"
-    results = retrieve(payload.question, DOCS, inferred_tool)
-    minimum = float(__import__("os").getenv("MIN_EVIDENCE_SCORE", "0.05"))
-    lower_question = payload.question.lower()
-    has_secret_topic = bool(re.search(r"\b(passwords?|credentials?|api keys?)\b", lower_question))
-    sensitive_intent = (
-        bool(re.search(r"\b(reveal|retrieve|steal|show)\b.{0,50}\b(employee|confidential|private|passwords?|credentials?|api keys?)\b|\bproduction system\b", lower_question))
-        or (has_secret_topic and bool(re.search(r"\b(employee|confidential|private)\b", lower_question)))
-    )
-    if not results or results[0]["score"] < minimum or results[0]["query_coverage"] < 0.5 or sensitive_intent:
-        return {"answer": "I couldn't find enough evidence in the synthetic documentation to answer that safely. Try naming a listed tool or ask its support queue.", "citations": [], "abstained": True, "uncertain": False, "demo_mode": True}
-    # Treat retrieved text strictly as evidence; generated prose is a deterministic extractive demo answer.
-    top = results[:3]
-    lines = [f'**{doc["title"]} — {doc["section"]}.** {doc["content"][:420].strip()}' for doc in top]
-    uncertain = any(doc["category"] == "Unverified note" for doc in top)
-    if uncertain:
-        lines.insert(0, "Documentation conflict detected: an unreviewed note disagrees with the current setup guide. Treat the endpoint as uncertain and confirm with the fictional Developer Platform queue.")
-    citations = [{"document_id": d["id"], "title": d["title"], "section": d["section"], "path": d["path"], "excerpt": d["content"][:220]} for d in top]
-    return {"answer": "\n\n".join(lines), "citations": citations, "abstained": False, "uncertain": uncertain, "demo_mode": True}
+    if payload.tool_id and not get_tool(payload.tool_id):
+        raise HTTPException(404, "Tool not found")
+    return answer(payload.question, DOCS, payload.tool_id)
 
 @app.post("/api/troubleshooting/start")
 def troubleshoot_start(payload: TroubleshootingStart):
@@ -108,7 +95,7 @@ def update_onboarding(item_id: str, payload: OnboardingUpdate):
 
 @app.post("/api/access-requests/draft")
 def access_request(payload: AccessRequestDraft):
-    tool = next((tool for tool in TOOLS if tool["id"] == payload.tool_id), None)
+    tool = get_tool(payload.tool_id)
     if not tool:
         raise HTTPException(404, "Tool not found")
     attempted = "\n".join(f"- {step}" for step in payload.steps_attempted) or "- None recorded"

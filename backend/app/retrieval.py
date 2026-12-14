@@ -1,4 +1,4 @@
-"""Small local hybrid retriever: BM25 + sparse TF-IDF cosine similarity."""
+"""Local hybrid retriever: BM25 + sparse TF-IDF cosine similarity, exposed as a LangChain retriever."""
 from collections import Counter
 import math
 import os
@@ -66,3 +66,27 @@ def retrieve(question: str, documents: list[dict], tool_id: str | None = None, l
         item["query_coverage"] = len(query_terms & doc_terms) / len(query_terms) if query_terms else 0.0
         ranked.append(item)
     return sorted(ranked, key=lambda item: item["score"], reverse=True)[:limit]
+
+
+# --- LangChain integration -------------------------------------------------
+from langchain_core.callbacks import CallbackManagerForRetrieverRun  # noqa: E402
+from langchain_core.documents import Document  # noqa: E402
+from langchain_core.retrievers import BaseRetriever  # noqa: E402
+
+
+class HybridRetriever(BaseRetriever):
+    """LangChain retriever over the local BM25 + TF-IDF hybrid ranker.
+
+    Scores and query coverage are kept in each Document's metadata so callers
+    can apply evidence thresholds before generating an answer.
+    """
+
+    documents: list[dict]
+    tool_id: str | None = None
+    k: int = 5
+
+    def _get_relevant_documents(self, query: str, *, run_manager: CallbackManagerForRetrieverRun) -> list[Document]:
+        return [
+            Document(page_content=doc["content"], metadata={key: value for key, value in doc.items() if key != "content"})
+            for doc in retrieve(query, self.documents, self.tool_id, self.k)
+        ]
